@@ -44,10 +44,10 @@ use tokio::{
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const MAX_PEERS: usize = 10;
-const MAX_CONCURRENT_PUZZLE_REQUESTS: usize = 30;
+const MAX_CONCURRENT_PUZZLE_REQUESTS: usize = 10;
 const MAX_CONSECUTIVE_REJECTIONS: usize = 5;
-const MAX_CONCURRENT_HEADER_REQUESTS: usize = 30;
-const HEADER_CHUNK_SIZE: u32 = 30;
+const MAX_CONCURRENT_HEADER_REQUESTS: usize = 10;
+const HEADER_CHUNK_SIZE: u32 = 100;
 
 const PEER_CONNECT_TIMEOUT: u64 = 20;
 const PEER_RECONNECT_DELAY: u64 = 10;
@@ -690,6 +690,60 @@ impl FullNodeRpcClient {
         })))
     }
 
+
+    pub async fn get_coin_spend(
+        &self,
+        coin_id: &str,
+        height: u32,
+    ) -> ClientResult<String> {
+        // Retrieve the coin's original data.
+        let record = self
+            .get_coin_record_by_name(coin_id)
+            .await?
+            .ok_or_else(|| io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Coin {} not found", coin_id),
+            ))?;
+
+        let coin_data = &record["coin"];
+
+        let parent_bytes = hex::decode(
+            coin_data["parent_coin_info"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Missing parent_coin_info"))?
+        )?;
+
+        let puzzle_bytes = hex::decode(
+            coin_data["puzzle_hash"]
+                .as_str()
+                .ok_or_else(|| io::Error::other("Missing puzzle_hash"))?
+        )?;
+
+        let parent_coin_info = Bytes32::try_from(parent_bytes.as_slice())
+            .map_err(|_| io::Error::other("Invalid parent coin ID"))?;
+
+        let puzzle_hash = Bytes32::try_from(puzzle_bytes.as_slice())
+            .map_err(|_| io::Error::other("Invalid puzzle hash"))?;
+
+        let amount = coin_data["amount"]
+            .as_u64()
+            .ok_or_else(|| io::Error::other("Invalid coin amount"))?;
+
+        let coin = Coin {
+            parent_coin_info,
+            puzzle_hash,
+            amount,
+        };
+
+        // Fetch only this coin's puzzle and solution.
+        Self::fetch_coin_spend(
+            self.manager.clone(),
+            coin,
+            height,
+        )
+        .await
+}
+
     // Try different peers if a peer rejects the historical removals request.
     pub async fn get_block_removals(
         &self,
@@ -1250,6 +1304,27 @@ async fn coin_record_by_name(
     }
 }
 
+#[derive(Deserialize)]
+struct CoinSpendQuery {
+    name: String,
+    height: u32,
+}
+
+async fn coin_spend(
+    State(state): State<AppState>,
+    Query(q): Query<CoinSpendQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let spend = state
+        .client
+        .get_coin_spend(&q.name, q.height)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    Ok(Json(json!({
+        "coin_spend": spend
+    })))
+}
+
 fn circuit_environment(root_dir: &std::path::Path) -> Vec<(String, String)> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -1404,6 +1479,7 @@ async fn main() -> ClientResult<()> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/peer_status", get(peer_status))
+        .route("/get_coin_spend", get(coin_spend))
         .route("/get_blockchain_state", get(blockchain_state))
         .route("/get_block_records", get(block_records))
         .route("/get_block_spends", get(block_spends))

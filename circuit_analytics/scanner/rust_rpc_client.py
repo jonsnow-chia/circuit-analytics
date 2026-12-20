@@ -153,6 +153,31 @@ class RustRpcClient:
 
         return record
 
+    async def get_coin_spend(self, coin_id: str, height: int):
+        if isinstance(coin_id, bytes):
+            coin_id = coin_id.hex()
+
+        data = await self._get(
+            "get_coin_spend",
+            {
+                "name": str(coin_id),
+                "height": height,
+            },
+        )
+
+        return CoinSpend.from_bytes(
+            bytes.fromhex(data["coin_spend"])
+        )
+
+
+    async def get_coin_spends(self, coin_ids, height):
+        return await asyncio.gather(
+            *(
+                self.get_coin_spend(coin_id, height)
+                for coin_id in coin_ids
+            )
+        )
+
 
     async def close(self):
         await self.session.close()

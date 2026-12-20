@@ -10,12 +10,14 @@ from typing import Any, Dict, List, Optional, Set
 
 from chia.full_node.full_node_rpc_client import FullNodeRpcClient
 from chia.types.blockchain_format.program import Program, uncurry
+from chia.wallet.util.compute_additions import compute_additions
 from chia_rs import CoinSpend
 from chia_rs.sized_bytes import bytes32
 
 from circuit_analytics.config import BYC_TAIL_HASH, CRT_TAIL_HASH, STATUTES_LAUNCHER_ID
 from circuit_analytics.drivers.protocol_math import PRECISION
 from circuit_analytics.drivers.registry import AnnouncerRegistry
+from circuit_analytics.drivers.statutes import (get_statutes_solution_info,calculate_statutes_puzzle_hash)
 from circuit_analytics.mods import (
     ATOM_ANNOUNCER_MOD_HASH,
     CAT_MOD_HASH,
@@ -40,7 +42,9 @@ from circuit_analytics.scanner.models import (
     LiveBlockHash,
     SavingsVaultCoin,
     ScannerHeight,
+    StatutesCoin,
     TreasuryCoin,
+    TrackedCoins,
     VaultCoin,
     create_tables,
 )
@@ -50,7 +54,6 @@ log = logging.getLogger(__name__)
 SECONDS_PER_DAY = 86400
 REORG_CHECK_DEPTH = 10
 REORG_SAFETY_BUFFER = 10
-BLOCKS_TO_FETCH = 100
 SPENDS_FETCH_CONCURRENCY = 10
 
 MAX_SQLITE_INT = 2**63 - 1
@@ -66,6 +69,83 @@ def safe_sqlite_int(value):
         return None
 
     return value
+
+
+def _get_all_coin_ids(conn: sqlite3.Connection) -> list[TrackedCoins]:
+    rows = conn.execute("""
+        SELECT name, height, 'vault' AS coin_type FROM vault_coin
+        UNION ALL
+        SELECT name, height, 'savings_vault' FROM savings_vault_coin
+        UNION ALL
+        SELECT name, height, 'statutes' FROM statutes_coin
+        UNION ALL
+        SELECT name, height, 'auction' FROM auction_coin
+        UNION ALL
+        SELECT name, height, 'treasury' FROM treasury_coin
+        UNION ALL
+        SELECT name, height, 'announcer' FROM announcer_coin
+        UNION ALL
+        SELECT name, height, 'governing_crt' FROM governing_crt
+    """).fetchall()
+
+    return [
+        TrackedCoins(name=name, height=height, coin_type=coin_type)
+        for name, height, coin_type in rows
+    ]
+
+
+async def _get_next_statutes_height(
+    client: FullNodeRpcClient,
+    tracked_coins: list[TrackedCoins],
+    current_height: int,
+) -> Optional[int]:
+
+    for coin in tracked_coins:
+        if coin.coin_type != "statutes":
+            continue
+
+        coin_id = (
+            bytes32.from_hexstr(coin.name)
+            if isinstance(coin.name, str)
+            else bytes32(coin.name)
+        )
+
+        record = await client.get_coin_record_by_name(coin_id)
+
+        if record and record.spent:
+            height = record.spent_block_index
+
+            if height <= current_height:
+                return height
+
+    return None
+
+
+async def _get_spent_tracked_coins(
+    client: FullNodeRpcClient,
+    coins: list[TrackedCoins],
+    start_height: int,
+    end_height: int,
+) -> list[tuple[TrackedCoins, Any]]:
+
+    results = []
+
+    for coin in coins:
+        coin_id = coin.name
+
+        if isinstance(coin_id, str):
+            coin_id = bytes32.from_hexstr(coin_id)
+        else:
+            coin_id = bytes32(coin_id)
+
+        record = await client.get_coin_record_by_name(coin_id)
+        if (
+            record
+            and record.spent
+        ):
+            results.append((coin, record))
+    return results
+
 
 
 async def _fetch_block_spends(client: FullNodeRpcClient, header_hash: bytes32, sem: asyncio.Semaphore):
@@ -96,6 +176,12 @@ def _upsert_vault_coin(conn: sqlite3.Connection, coin: VaultCoin) -> None:
         ),
     )
 
+def _upsert_statutes_coin(conn: sqlite3.Connection, coin: StatutesCoin) -> None:
+    conn.execute("DELETE FROM statutes_coin")
+    conn.execute(
+        "INSERT OR REPLACE INTO statutes_coin VALUES (?, ?)",
+        (coin.name, coin.height),
+    )
 
 def _upsert_savings_coin(conn: sqlite3.Connection, coin: SavingsVaultCoin) -> None:
     conn.execute(
@@ -152,6 +238,7 @@ def _mark_coins_spent(conn: sqlite3.Connection, coin_names: Set[str]) -> None:
     conn.execute(f"DELETE FROM auction_coin WHERE name IN ({placeholders})", names_list)
     conn.execute(f"UPDATE governing_crt SET spent=1 WHERE name IN ({placeholders})", names_list)
     conn.execute(f"UPDATE announcer_coin SET spent=1 WHERE name IN ({placeholders})", names_list)
+    conn.execute(f"DELETE FROM statutes_coin WHERE name IN ({placeholders})",names_list)
 
 
 def _delete_coins_at_height(conn: sqlite3.Connection, height: int) -> None:
@@ -163,6 +250,7 @@ def _delete_coins_at_height(conn: sqlite3.Connection, height: int) -> None:
     conn.execute("DELETE FROM announcer_coin WHERE height >= ?", (height,))
     conn.execute("DELETE FROM live_block_hash WHERE height >= ?", (height,))
     conn.execute("DELETE FROM block_stats_v2 WHERE height >= ?", (height,))
+    conn.execute("DELETE FROM statutes_coin WHERE height >= ?", (height,))
 
 
 def _save_coin(conn: sqlite3.Connection, coin: Any) -> None:
@@ -178,6 +266,13 @@ def _save_coin(conn: sqlite3.Connection, coin: Any) -> None:
         _upsert_announcer_coin(conn, coin)
     elif isinstance(coin, GoverningCRT):
         _upsert_governing_crt(conn, coin)
+    elif isinstance(coin, StatutesCoin):
+        log.info(
+            "Saving Statutes successor: %s at height %s",
+            coin.name,
+            coin.height,
+        )
+        _upsert_statutes_coin(conn, coin)
 
 
 def _write_block_stats(conn: sqlite3.Connection, stats: BlockStatsV2) -> None:
@@ -483,8 +578,8 @@ async def scan_blocks(
             stored_hashes = _get_live_hashes(conn, check_start_height, last_height)
 
             for block_record in current_block_records:
-                height = block_record["height"]
-                current_hash = block_record["header_hash"]
+                height = block_record.height
+                current_hash = block_record.header_hash
                 if height in stored_hashes and stored_hashes[height] != current_hash:
                     log.warning("Reorg at height %s", height)
                     reorg_detected = True
@@ -537,9 +632,6 @@ async def scan_blocks(
         conn.close()
         return {"blocks_synced": 0, "blocks_with_ops": 0, "last_height": last_height, "last_timestamp": None}
 
-    if max_blocks is not None:
-        current_height = min(last_height + max_blocks, current_height)
-
     print(f"Scanning blocks {last_height + 1} to {current_height} ({current_height - last_height} blocks)")
 
     total_blocks_scanned = 0
@@ -550,11 +642,36 @@ async def scan_blocks(
 
     sem = asyncio.Semaphore(SPENDS_FETCH_CONCURRENCY)
 
-    for end_height in range(last_height + 1, current_height + 1, BLOCKS_TO_FETCH):
+    scan_start = last_height + 1
+
+    while scan_start <= current_height:
+
+        tracked_coins = _get_all_coin_ids(conn)
+
+        if not tracked_coins:
+            tracked_coins.append(
+                TrackedCoins(
+                    name=STATUTES_LAUNCHER_ID,
+                    height=0,
+                    coin_type="statutes",
+                )
+            )
+
+        statutes_height = await _get_next_statutes_height(
+            client,
+            tracked_coins,
+            current_height,
+        )
+
+        if statutes_height is not None:
+            fetch_end = statutes_height + 1
+        else:
+            fetch_end = current_height + 1
+
+        end_height = scan_start
         retries = 3
         while retries:
             try:
-                fetch_end = min(end_height + BLOCKS_TO_FETCH, current_height + 1)
                 block_records = await client.get_block_records(end_height, fetch_end)
                 break
             except asyncio.TimeoutError:
@@ -569,30 +686,71 @@ async def scan_blocks(
 
         total_blocks_scanned += len(block_records)
 
-        # Pre-fetch block spends for all transaction blocks in this batch concurrently.
-        tx_records = [br for br in block_records if br["timestamp"]]
-        if tx_records:
-            fetched = await asyncio.gather(
-                *[_fetch_block_spends(client, bytes32.from_hexstr(br["header_hash"]), sem) for br in tx_records]
+        # Preserve the records fetched for this iteration.
+        block_records_by_height = {
+            record.height: record
+            for record in block_records
+        }
+
+        spent_coins = await _get_spent_tracked_coins(
+            client,
+            tracked_coins,
+            end_height,
+            fetch_end,
+        )
+
+        spends_by_height = {}
+
+        # Statutes spends require fetching all spends in the block.
+        statutes_heights = {
+            record.spent_block_index
+            for coin, record in spent_coins
+            if coin.coin_type == "statutes"
+        }
+
+        # Fetch complete spends only for Statutes spends
+        # within the current block range.
+        for height in statutes_heights:
+            block_record = block_records_by_height.get(height)
+
+            if block_record is None:
+                continue
+
+            spends_by_height[height] = await client.get_block_spends(
+                block_record.header_hash
             )
-            spends_map = {br["header_hash"]: spends for br, spends in zip(tx_records, fetched)}
-        else:
-            spends_map = {}
+
+        # Fetch individual spends for all other tracked coins.
+        for coin, record in spent_coins:
+            height = record.spent_block_index
+
+            if coin.coin_type == "statutes":
+                continue
+
+            if height not in block_records_by_height:
+                continue
+
+            spends_by_height.setdefault(height, []).append(
+                await client.get_coin_spend(coin.name, height)
+            )           
+        
+
 
         for block_record in block_records:
-            if not block_record["timestamp"]:
-                new_last_height = block_record["height"]
+            height = block_record.height
+
+            if block_record.timestamp == 0:
                 continue
+
+            block_spends = spends_by_height.get(height, [])
 
             block_delta = StatsDelta()
             coins_to_add = []
             coins_to_remove: Set[str] = set()
-            last_statutes_info = None
-
-            block_spends = spends_map.get(block_record["header_hash"])
+            last_statutes_info = None   
 
             if block_spends:
-                log.debug("Processing spends for height: %s", block_record["height"])
+                log.debug("Processing spends for height: %s", block_record.height)
                 for coin_spend in block_spends:
                     mod, args = uncurry(coin_spend.puzzle_reveal)
                     mod_hash = mod.get_tree_hash()
@@ -612,17 +770,21 @@ async def scan_blocks(
                         handler_result = statutes_handler.handle(
                             coin_spend, block_record, statutes_struct, last_updated
                         )
-                        if handler_result and handler_result.stats_delta.last_updated is not None:
-                            last_updated = handler_result.stats_delta.last_updated
+
                     elif mod_hash == SINGLETON_MOD_HASH:
-                        handler_result = oracle_handler.handle(coin_spend, block_record, statutes_struct)
+                            handler_result = oracle_handler.handle(coin_spend, block_record, statutes_struct)
 
                     if handler_result:
+                        if handler_result.stats_delta.last_updated is not None:
+                            last_updated = handler_result.stats_delta.last_updated
+
                         block_delta = block_delta + handler_result.stats_delta
                         coins_to_add.extend(handler_result.coins_to_add)
                         coins_to_remove.update(handler_result.coins_to_remove)
+
                         if handler_result.last_statutes_info:
                             last_statutes_info = handler_result.last_statutes_info
+                            
 
             # Update running state
             if block_delta.statutes_price is not None:
@@ -654,9 +816,9 @@ async def scan_blocks(
 
             if has_ops:
                 block_stat = BlockStatsV2(
-                    height=block_record["height"],
-                    block_hash=block_record["header_hash"],
-                    timestamp=block_record["timestamp"],
+                    height=block_record.height,
+                    block_hash=block_record.header_hash,
+                    timestamp=block_record.timestamp,
                     last_updated=last_updated,
                     statutes_price=statutes_price,
                     current_stability_fee_df=current_stability_fee_df,
@@ -725,13 +887,18 @@ async def scan_blocks(
 
             _mark_coins_spent(conn, coins_to_remove)
 
+                 # Save hash for reorg detection, even if this block had no operations.
             conn.execute(
-                "INSERT OR REPLACE INTO live_block_hash (height, block_hash) VALUES (?,?)",
-                (block_record["height"], block_record["header_hash"]),
+                """
+                INSERT OR REPLACE INTO live_block_hash (height, block_hash)
+                VALUES (?, ?)
+                """,
+                (height, block_record.header_hash),
             )
 
-            new_last_height = block_record["height"]
-            new_last_timestamp = block_record["timestamp"]
+            # Advance checkpoint for every successfully processed block.
+            new_last_height = height
+            new_last_timestamp = block_record.timestamp
 
             await asyncio.sleep(0)
 
@@ -739,6 +906,11 @@ async def scan_blocks(
             _set_last_height(conn, new_last_height)
 
         _downsample_old_blockstats(conn, current_timestamp)
+
+        if new_last_height == -1:
+            break
+
+        scan_start = new_last_height + 1
         conn.commit()
 
         print(

@@ -366,8 +366,10 @@ def calculate_statutes_puzzle_hash(statutes_struct: Program, inner_puzzle_hash: 
     Equivalent of calculate-statutes-puzzle-hash function in statutes_utils.clib.
     """
     return curry_and_treehash(
-        statutes_struct.first(),
-        statutes_struct.get_tree_hash() if statutes_struct.rest().list_len() > 0 else statutes_struct.rest(),
+        statutes_struct.first().as_atom(),
+        statutes_struct.get_tree_hash()
+        if statutes_struct.rest().list_len() > 0
+        else statutes_struct.rest().as_atom(),
         inner_puzzle_hash,
     )
 

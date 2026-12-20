@@ -2,11 +2,13 @@ import logging
 from typing import Any, Dict, Optional
 
 from chia.types.blockchain_format.program import Program, uncurry
+from chia.wallet.util.compute_additions import compute_additions
 from chia_rs import CoinSpend
 
 from circuit_analytics.drivers.statutes import Statutes, StatutePosition
 from circuit_analytics.mods import SINGLETON_ISA_MOD
 from circuit_analytics.scanner.handlers.base import HandlerResult, SpendHandler
+from circuit_analytics.scanner.models import StatutesCoin
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +37,21 @@ class StatutesHandler(SpendHandler):
         delta = result.stats_delta
 
         result.last_statutes_info = statutes_info
+        additions = compute_additions(coin_spend)
+
+        additions = compute_additions(coin_spend)
+
+        for coin in additions:
+            if (
+                coin.parent_coin_info == coin_spend.coin.name()
+                and coin.amount == coin_spend.coin.amount
+            ):
+                result.coins_to_add.append(
+                    StatutesCoin(
+                        name=coin.name().hex(),
+                        height=block_record.height,
+                    )
+                )
 
         if statutes_info.price_info[1] == last_updated:
             return result
