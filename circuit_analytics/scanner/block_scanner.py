@@ -95,40 +95,63 @@ def _get_all_coin_ids(conn: sqlite3.Connection) -> list[TrackedCoins]:
 
 
 async def _get_spent_tracked_coins(
+    conn: sqlite3.Connection,
     client: FullNodeRpcClient,
     coins: list[TrackedCoins],
     start_height: int,
     end_height: int,
-) -> list[tuple[TrackedCoins, Any, str]]:
+) -> list[tuple[str, int, str]]:
 
     if not coins:
         return []
+    coin_ids = [coin.name for coin in coins]
 
-    coin_map = {}
-    for coin in coins:
-        coin_id = coin.name
+    spent_coins = init_spent_coins_db(conn)
+    
 
-        coin_id = str(coin_id)
-
-        coin_map[coin_id] = coin
-
+    unspent_coins = [
+        coin for coin in coins
+        if str(coin.name) not in spent_coins
+    ]
+    
+    
+    coin_map = {
+        str(coin.name): unspent_coins
+        for coin in unspent_coins
+    }
+    
     records = await client.get_coin_records_by_names(
         list(coin_map.keys())
     )
-
-    results = []
-
-    for record in records:
-        coin = coin_map.get(record.coin_id)
-        
-        if (
-            coin is not None
-            and record.spent
-            and start_height <= record.spent_block_index <= end_height
-        ):
-            results.append((coin, record, coin.coin_type))
     
-    return results
+    new_records = [
+        (
+            record["coin_id"],
+            record["spent_block_index"],
+            coin_map[record["coin_id"]][0].coin_type,
+        )
+        for record in records
+        if record["spent"]
+        and record["coin_id"] in coin_map
+    ]
+
+    all_spent_coins = {
+        record[0]: record
+        for record in spent_coins + new_records
+    }
+
+    # Keep records spent at or after start_height.
+    all_spent_coins = [
+        record for record in all_spent_coins.values()
+        if record[1] >= start_height -1
+    ]
+
+    update_spent_coins_db(conn, all_spent_coins)
+    
+    return [
+        record for record in all_spent_coins
+        if start_height - 1 <= record[1] <= end_height +1
+    ]
 
 
 def get_statutes_struct() -> Program:
@@ -137,7 +160,30 @@ def get_statutes_struct() -> Program:
 
 
 # --- DB helpers ---
+def init_spent_coins_db(conn: sqlite3.Connection):
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS spent_coins (
+            coin_id TEXT PRIMARY KEY,
+            spent_height INTEGER NOT NULL,
+            coin_type TEXT NOT NULL
+        )
+    """)
+    conn.commit()
 
+    return conn.execute("""
+        SELECT coin_id, spent_height, coin_type
+        FROM spent_coins
+    """).fetchall()
+
+def update_spent_coins_db(conn: sqlite3.Connection, all_spent_coins):
+    conn.execute("DELETE FROM spent_coins")
+
+    conn.executemany("""
+        INSERT INTO spent_coins (coin_id, spent_height, coin_type)
+        VALUES (?, ?, ?)
+    """, all_spent_coins)
+
+    conn.commit()
 
 def _upsert_vault_coin(conn: sqlite3.Connection, coin: VaultCoin) -> None:
     conn.execute(
@@ -516,13 +562,14 @@ async def scan_blocks(
         last_updated = coin_record.timestamp
         statutes_spent_height = coin_record.spent_block_index + 1
     else:
+        
         # Initialize running state from last block_stats_v2
         row = conn.execute(
             "SELECT timestamp, current_stability_fee_df, current_interest_rate_df, "
             "cumulative_stability_fee_df, cumulative_interest_rate_df, statutes_price, last_updated "
             "FROM block_stats_v2 ORDER BY height DESC LIMIT 1"
         ).fetchone()
-        init=False
+        
         if row:
             last_updated = row[0]
         else:
@@ -554,10 +601,10 @@ async def scan_blocks(
         check_start_height = max(1, last_height - REORG_CHECK_DEPTH + 1)
         reorg_detected = False
         reorg_height = None
-
+        
         try:
-            end_check_height = min(last_height + 1, current_height + 1)
-            current_block_records = await client.get_block_records(check_start_height, end_check_height)
+            end_check_height = min(int(last_height) + 1, int(current_height) + 1)
+            current_block_records = await client.get_block_records(check_start_height - 1, end_check_height)
             stored_hashes = _get_live_hashes(conn, check_start_height, last_height)
 
             for block_record in current_block_records:
@@ -628,6 +675,18 @@ async def scan_blocks(
     while last_height <= current_height:
 
         tracked_coins = _get_all_coin_ids(conn)
+       
+
+        if tracked_coins:
+           statutes_coin = next(
+                    (coin for coin in tracked_coins if coin.coin_type == "statutes"),
+                    None,
+                )
+
+           log.info("Getting Statutes launcher coin record")
+           coin_record = await client.get_coin_records_by_names(statutes_coin.name)
+           statutes_spent_height = coin_record[0].spent_block_index + 1
+
 
         if not any(c.coin_type == "statutes" for c in tracked_coins):
             tracked_coins.append(
@@ -637,22 +696,13 @@ async def scan_blocks(
                     coin_type="statutes",
                 )
             )
-       
-
-        if not init:
-           statutes_coin = next(
-                    (coin for coin in tracked_coins if coin.coin_type == "statutes"),
-                    None,
-                )
-           log.info("Getting Statutes launcher coin record")
-           coin_record = await client.get_coin_records_by_names(statutes_coin.name)
-           statutes_spent_height = coin_record[0].spent_block_index + 1
-
+           
         
         retries = 3
+        
         while retries:
             try:
-                block_records = await client.get_block_records(last_height, statutes_spent_height)
+                block_records = await client.get_block_records(last_height - 1, statutes_spent_height)
                 
                 break
             except asyncio.TimeoutError:
@@ -674,6 +724,7 @@ async def scan_blocks(
         }
     
         spent_coins = await _get_spent_tracked_coins(
+            conn,
             client,
             tracked_coins,
             last_height,
@@ -685,14 +736,7 @@ async def scan_blocks(
         spends_by_height = {}
 
         # Statutes spends require fetching all spends in the block.
-        statutes_height = next(
-            (
-                record.spent_block_index
-                for coin, record, coin_type in spent_coins
-                if coin_type == "statutes"
-            ),
-            None,
-        )
+        statutes_height = statutes_spent_height - 1
 
         
 
@@ -711,8 +755,7 @@ async def scan_blocks(
         
         
         # Fetch individual spends for all other tracked coins.
-        for coin, record, coin_type in spent_coins:
-            height = record.spent_block_index
+        for coin_id, height, coin_type in spent_coins:
             if height == statutes_height:
                 continue
 
@@ -723,8 +766,8 @@ async def scan_blocks(
                 continue
 
             spends_by_height.setdefault(height, []).append(
-                await client.get_coin_spend(coin.name, height)
-            )           
+                await client.get_coin_spend(coin_id, height)
+            )         
         
 
 
