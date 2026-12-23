@@ -4,6 +4,16 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Optional
 
+@dataclass
+class StatutesCoin:
+    name: str
+    height: int
+
+@dataclass
+class TrackedCoins:
+    name: str
+    height: int
+    coin_type: str
 
 @dataclass
 class VaultCoin:
@@ -228,6 +238,11 @@ def create_tables(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS ix_savings_vault_coin_height ON savings_vault_coin (height);
 
+        CREATE TABLE IF NOT EXISTS statutes_coin (
+            name TEXT PRIMARY KEY,
+            height INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS auction_coin (
             name TEXT PRIMARY KEY,
             auction_type INTEGER NOT NULL,
@@ -335,6 +350,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
             registry_operations_count INTEGER NOT NULL DEFAULT 0,
             registered_announcer_count_delta INTEGER NOT NULL DEFAULT 0
         );
+   
         CREATE INDEX IF NOT EXISTS ix_block_stats_v2_timestamp ON block_stats_v2 (timestamp);
 
         CREATE TABLE IF NOT EXISTS daily_block_stats_v2 (

@@ -14,16 +14,17 @@ use axum::{
     Json, Router,
     extract::{Query, State},
     http::StatusCode,
-    routing::get,
+    routing::{get,post},
 };
 
 use chia_wallet_sdk::{
     chia::{
         protocol::{
-            ChiaProtocolMessage, Coin, CoinSpend, NewPeakWallet, RejectAdditionsRequest,
-            RejectBlockHeaders, RejectCoinState, RejectRemovalsRequest, RequestAdditions,
-            RequestBlockHeaders, RequestCoinState, RequestRemovals, RespondAdditions,
-            RespondBlockHeaders, RespondCoinState, RespondRemovals,
+            Coin, CoinSpend,
+            ChiaProtocolMessage, NewPeakWallet, RejectAdditionsRequest, RejectBlockHeaders,
+            RejectCoinState, RejectRemovalsRequest, RequestAdditions, RequestBlockHeaders,
+            RequestCoinState, RequestRemovals, RespondAdditions, RespondBlockHeaders,
+            RespondCoinState, RespondRemovals,
         },
         traits::Streamable,
     },
@@ -44,10 +45,10 @@ use tokio::{
 type ClientResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const MAX_PEERS: usize = 10;
-const MAX_CONCURRENT_PUZZLE_REQUESTS: usize = 30;
+const MAX_CONCURRENT_PUZZLE_REQUESTS: usize = 10;
 const MAX_CONSECUTIVE_REJECTIONS: usize = 5;
-const MAX_CONCURRENT_HEADER_REQUESTS: usize = 30;
-const HEADER_CHUNK_SIZE: u32 = 30;
+const MAX_CONCURRENT_HEADER_REQUESTS: usize = 10;
+const HEADER_CHUNK_SIZE: u32 = 100;
 
 const PEER_CONNECT_TIMEOUT: u64 = 20;
 const PEER_RECONNECT_DELAY: u64 = 10;
@@ -608,18 +609,27 @@ impl FullNodeRpcClient {
         }
     }
 
-    pub async fn get_coin_record_by_name(&self, coin_id: &str) -> ClientResult<Option<Value>> {
-        // Decode coin ID.
-        let coin_bytes = hex::decode(coin_id)?;
+    pub async fn get_coin_record_by_names(&self, coin_ids: &[String]) -> ClientResult<Vec<Value>> {
+        const CHUNK_SIZE: usize = 500;
 
-        let coin_id_bytes = Bytes32::try_from(coin_bytes.as_slice())
-            .map_err(|_| io::Error::other("Invalid coin ID"))?;
+        if coin_ids.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        // Reserve a connected peer before selecting the peak.
+        // Decode all coin IDs.
+        let coin_id_bytes: Vec<Bytes32> = coin_ids
+            .iter()
+            .map(|coin_id| {
+                let bytes = hex::decode(coin_id).map_err(|e| io::Error::other(e.to_string()))?;
+
+                Bytes32::try_from(bytes.as_slice()).map_err(|_| io::Error::other("Invalid coin ID"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Reserve one connected peer.
         let reservation = self.manager.acquire_peer().await?;
         let slot = reservation.slot.clone();
 
-        // Use the peak announced by this specific peer
         let genesis_challenge = std::env::var("GENESIS_CHALLENGE")
             .map_err(|_| io::Error::other("GENESIS_CHALLENGE is not set"))?;
 
@@ -633,61 +643,97 @@ impl FullNodeRpcClient {
             .as_ref()
             .ok_or_else(|| io::Error::other("Peer connection unavailable"))?;
 
-        // Request the coin state using this peer's own peak hash.
-        let request = RequestCoinState {
-            coin_ids: vec![coin_id_bytes],
-            previous_height: None,
-            header_hash: genesis_challenge,
-            subscribe: false,
-        };
+        let mut all_results = Vec::new();
 
-        let result = timeout(
-            Duration::from_secs(30),
-            peer.request_fallible::<RespondCoinState, RejectCoinState, RequestCoinState>(request),
-        )
-        .await;
+        // Process coin IDs in chunks.
+        for chunk in coin_id_bytes.chunks(CHUNK_SIZE) {
+            let request = RequestCoinState {
+                coin_ids: chunk.to_vec(),
+                previous_height: None,
+                header_hash: genesis_challenge,
+                subscribe: false,
+            };
 
-        let response = match result {
-            Ok(Ok(Ok(response))) => response,
+            let result = timeout(
+                Duration::from_secs(30),
+                peer.request_fallible::<RespondCoinState, RejectCoinState, RequestCoinState>(
+                    request,
+                ),
+            )
+            .await;
 
-            Ok(Ok(Err(rejection))) => {
-                return Err(io::Error::other(format!("Coin state rejected: {rejection:?}")).into());
-            }
+            let response = match result {
+                Ok(Ok(Ok(response))) => response,
 
-            Ok(Err(error)) => {
-                slot.connected.store(false, Ordering::SeqCst);
-                return Err(error.into());
-            }
+                Ok(Ok(Err(rejection))) => {
+                    return Err(
+                        io::Error::other(format!("Coin state rejected: {rejection:?}")).into(),
+                    );
+                }
 
-            Err(error) => {
-                slot.connected.store(false, Ordering::SeqCst);
-                return Err(io::Error::new(io::ErrorKind::TimedOut, error.to_string()).into());
-            }
-        };
+                Ok(Err(error)) => {
+                    slot.connected.store(false, Ordering::SeqCst);
+                    return Err(error.into());
+                }
+
+                Err(error) => {
+                    slot.connected.store(false, Ordering::SeqCst);
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, error.to_string()).into());
+                }
+            };
+
+            let results: Vec<Value> = response
+                .coin_states
+                .into_iter()
+                .map(|state| {
+                    json!({
+                        "coin_id": hex::encode(state.coin.coin_id()),
+                        "coin": {
+                            "parent_coin_info": hex::encode(state.coin.parent_coin_info),
+                            "puzzle_hash": hex::encode(state.coin.puzzle_hash),
+                            "amount": state.coin.amount
+                        },
+                        "confirmed_block_index": state.created_height,
+                        "spent_block_index": state.spent_height,
+                        "spent": state.spent_height.is_some()
+                    })
+                })
+                .collect();
+
+            all_results.extend(results);
+        }
 
         self.manager.record_success(&slot);
 
-        // Find the requested coin.
-        let state = response
-            .coin_states
-            .into_iter()
-            .find(|state| state.coin.coin_id() == coin_id_bytes);
+        Ok(all_results)
+    }
 
-        let Some(state) = state else {
-            return Ok(None);
+    pub async fn get_coin_spend(&self, coin_id: Bytes32, height: u32) -> ClientResult<String> {
+        let records = self
+            .get_coin_record_by_names(&[hex::encode(coin_id)])
+            .await?;
+
+        let record = records
+            .first()
+            .ok_or_else(|| io::Error::other("Coin record not found"))?;
+
+        let coin_data = &record["coin"];
+
+        let coin = Coin {
+            parent_coin_info: Bytes32::try_from(
+                hex::decode(coin_data["parent_coin_info"].as_str().unwrap())?.as_slice()
+            ).map_err(|_| io::Error::other("Invalid parent coin ID"))?,
+
+            puzzle_hash: Bytes32::try_from(
+                hex::decode(coin_data["puzzle_hash"].as_str().unwrap())?.as_slice()
+            ).map_err(|_| io::Error::other("Invalid puzzle hash"))?,
+
+            amount: coin_data["amount"]
+                .as_u64()
+                .ok_or_else(|| io::Error::other("Invalid coin amount"))?,
         };
 
-        // Return a JSON representation.
-        Ok(Some(json!({
-            "coin": {
-                "parent_coin_info": hex::encode(state.coin.parent_coin_info),
-                "puzzle_hash": hex::encode(state.coin.puzzle_hash),
-                "amount": state.coin.amount
-            },
-            "confirmed_block_index": state.created_height,
-            "spent_block_index": state.spent_height,
-            "spent": state.spent_height.is_some()
-        })))
+        Self::fetch_coin_spend(self.manager.clone(), coin, height).await
     }
 
     // Try different peers if a peer rejects the historical removals request.
@@ -797,6 +843,7 @@ impl FullNodeRpcClient {
         height: u32,
     ) -> ClientResult<String> {
         let coin_id = coin.coin_id();
+
         let peer_count = manager.peers.len();
 
         let mut attempted = HashSet::new();
@@ -836,17 +883,27 @@ impl FullNodeRpcClient {
                 Ok(Ok(Ok(response))) => {
                     manager.record_success(&slot);
 
-                    let spend = CoinSpend {
-                        coin,
-                        puzzle_reveal: response.puzzle,
-                        solution: response.solution,
-                    };
+                    // Verify the response belongs to the requested coin and height.
+                    if response.coin_name != coin_id || response.height != height {
+                        return Err(io::Error::other(
+                            "Puzzle solution response coin ID or height mismatch"
+                        ).into());
+                    }
 
-                    let bytes = spend.to_bytes().map_err(|e| {
-                        io::Error::other(format!("CoinSpend serialization failed: {e}"))
+                    // Assemble the complete CoinSpend.
+                    let coin_spend = CoinSpend::new(
+                        coin,
+                        response.puzzle,
+                        response.solution,
+                    );
+
+                    let bytes = coin_spend.to_bytes().map_err(|e| {
+                        io::Error::other(format!(
+                            "CoinSpend serialization failed: {e}"
+                        ))
                     })?;
 
-                    return Ok(hex::encode(bytes.as_slice()));
+                    return Ok(hex::encode(bytes));
                 }
 
                 Ok(Ok(Err(rejection))) => {
@@ -868,28 +925,14 @@ impl FullNodeRpcClient {
                     drop(guard);
 
                     slot.connected.store(false, Ordering::SeqCst);
-
                     last_error = format!("Puzzle solution request failed: {error}");
-
-                    eprintln!(
-                        "Peer {} failed puzzle solution request at height {}: {}",
-                        index, height, last_error
-                    );
                 }
 
                 Err(error) => {
                     drop(guard);
 
                     slot.connected.store(false, Ordering::SeqCst);
-
                     last_error = format!("Puzzle solution request timed out: {error}");
-
-                    eprintln!(
-                        "Peer {} timed out fetching coin {} at height {}",
-                        index,
-                        hex::encode(coin_id),
-                        height
-                    );
                 }
             }
         }
@@ -1231,23 +1274,50 @@ async fn block_spends(
 
 #[derive(Deserialize)]
 struct CoinRecordQuery {
-    name: String,
+    names: Vec<String>,
 }
 
-async fn coin_record_by_name(
+async fn coin_record_by_names(
     State(state): State<AppState>,
-    Query(q): Query<CoinRecordQuery>,
+    Json(q): Json<CoinRecordQuery>,
 ) -> Result<Json<Value>, (StatusCode, String)> {
-    let record = state
+    let records = state
         .client
-        .get_coin_record_by_name(&q.name)
+        .get_coin_record_by_names(&q.names)
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    match record {
-        Some(record) => Ok(Json(record)),
-        None => Err((StatusCode::NOT_FOUND, "Coin not found".into())),
+    if records.is_empty() {
+        return Err((StatusCode::NOT_FOUND, "No coin records found".into()));
     }
+
+    Ok(Json(json!(records)))
+}
+
+#[derive(Deserialize)]
+struct CoinSpendQuery {
+    name: String,
+    height: u32,
+}
+
+async fn coin_spend(
+    State(state): State<AppState>,
+    Query(q): Query<CoinSpendQuery>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let bytes = hex::decode(&q.name).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+
+    let coin_id = Bytes32::try_from(bytes.as_slice())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid coin ID".to_string()))?;
+
+    let spend = state
+        .client
+        .get_coin_spend(coin_id, q.height)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+
+    Ok(Json(json!({
+        "coin_spend": spend
+    })))
 }
 
 fn circuit_environment(root_dir: &std::path::Path) -> Vec<(String, String)> {
@@ -1404,10 +1474,11 @@ async fn main() -> ClientResult<()> {
     let app = Router::new()
         .route("/health", get(health))
         .route("/peer_status", get(peer_status))
+        .route("/get_coin_spend", get(coin_spend))
         .route("/get_blockchain_state", get(blockchain_state))
         .route("/get_block_records", get(block_records))
         .route("/get_block_spends", get(block_spends))
-        .route("/get_coin_record_by_name", get(coin_record_by_name))
+        .route("/get_coin_record_by_names", post(coin_record_by_names))
         .with_state(state);
 
     let address = "127.0.0.1:8090";
