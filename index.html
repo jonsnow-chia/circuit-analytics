@@ -359,13 +359,14 @@ const metricScales = {
     bad_debt: 1000,
     bad_debt_principal: 1000,
     fees_received: 1000,
+    crt_in_circulation: 1000,
     interest_paid: 100,
     savings_balance: 1000,
     collateral: 1000000000000,
     collateral_deposited: 1000000000000,
     collateral_withdrawn: 1000000000000,
     collateral_usd: 1,
-    collateral_ratio: 100,
+    collateral_ratio: 1000,
     byc_borrowed: 1000,
     byc_repaid: 1000,
     fees_paid: 1000000,
@@ -665,7 +666,7 @@ function draw(){
 const today = new Date();
 const oneMonthAgo = new Date(today);
 
-oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 1);
+oneMonthAgo.setMonth(oneMonthAgo.getMonth() - 3);
 
 const formatDate = date => {
     const year = date.getFullYear();
